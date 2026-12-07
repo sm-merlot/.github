@@ -8,18 +8,22 @@ on:
 permissions:
   contents: read
 
+# GitHub-hosted, not the homelab runners: this repo is public, so its own CI
+# never runs on the homelab.
 jobs:
   test:
-    runs-on: homelab-1gb
-    container: node:24
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
       - run: npm ci
       # Runs the inline scripts of release-command.yml and version-pr/action.yml.
       - run: npm test
 
   actionlint:
-    runs-on: homelab-1gb
+    runs-on: ubuntu-latest
     container: rhysd/actionlint:1.7.12
     steps:
       - uses: actions/checkout@v7
