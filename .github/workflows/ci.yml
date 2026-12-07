@@ -24,7 +24,8 @@ jobs:
 
   actionlint:
     runs-on: ubuntu-latest
-    container: rhysd/actionlint:1.7.12
     steps:
       - uses: actions/checkout@v7
-      - run: actionlint -color
+      # Not as the job container: the image runs as a user that cannot write
+      # the runner's files, which breaks checkout's post step.
+      - run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
