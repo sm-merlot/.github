@@ -1,0 +1,310 @@
+name: Release command
+
+# The /release PR comment, shared by every sm-merlot project (and scme0's).
+# Each repo calls this from a thin workflow of its own; see README.md.
+#
+# Every project keeps a "chore: version packages" PR open (changesets), kept a
+# draft by the version-pr action so it cannot be merged by hand. To ship,
+# comment /release on it:
+#
+# - With tests-workflow set (the apps: Stitches, D'habitude, getchops): that
+#   workflow is started by hand (workflow_dispatch) on the PR's branch, and the
+#   PR gets the release-pending label. When the run passes on the PR's current
+#   commit, and main has not moved on, the PR is marked ready, squash-merged
+#   and the dispatch workflows start. /release-tests (or the release-tests
+#   label) runs the same suite without merging, on any PR from the repo.
+# - Without it (the rest): the PR is merged straight away, if main has not
+#   moved on since it was built, and the dispatch workflows start.
+#
+# Everything runs on the caller's GITHUB_TOKEN. A merge made with it starts no
+# push workflows, so the repo's release workflow (which tags, and builds) is
+# started here by workflow_dispatch, the one event GITHUB_TOKEN may start.
+# GitHub fires no workflow_run for a run GITHUB_TOKEN started either, so this
+# job waits for the test run itself. A full run started by a person from the
+# Actions page does fire workflow_run: callers with tests also trigger on that,
+# and the same code reports it and merges a PR waiting on /release.
+#
+# The script is inline rather than in a file so that the version a caller pins
+# is the version that runs: a reusable workflow cannot check out its own ref.
+# test/release-command.test.js runs it from this file.
+
+on:
+  workflow_call:
+    inputs:
+      tests-workflow:
+        description: >-
+          File name of the full test workflow (e.g. test.yml) that must pass
+          before /release merges. Empty: /release merges straight away.
+        type: string
+        default: ''
+      dispatch:
+        description: >-
+          Workflow files to start on the base branch after the merge,
+          space-separated (e.g. "release.yml" or "release.yml build.yml").
+          Each needs a workflow_dispatch trigger.
+        type: string
+        default: release.yml
+      runs-on:
+        description: Runner label. scme0 repos have no homelab runner.
+        type: string
+        default: homelab-1gb
+      timeout-minutes:
+        description: How long to wait for the full test run.
+        type: number
+        default: 90
+
+jobs:
+  release:
+    # issue_comment: /release or /release-tests, from someone with write access.
+    # pull_request: the release-tests label, on a branch of this repo.
+    # workflow_run: a full test run a person started from the Actions page.
+    # (/release's own runs never arrive here: GITHUB_TOKEN starts them.)
+    if: |
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       startsWith(github.event.comment.body, '/release') &&
+       (github.event.comment.author_association == 'OWNER' ||
+        github.event.comment.author_association == 'MEMBER' ||
+        github.event.comment.author_association == 'COLLABORATOR')) ||
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'release-tests' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'workflow_dispatch' &&
+       github.event.workflow_run.triggering_actor.login != 'github-actions[bot]')
+    # On homelab-1gb (HOM-42): the wait holds only a small pod, and 1gb jobs
+    # take no CI slot, so nothing heavier queues behind it.
+    runs-on: ${{ inputs.runs-on }}
+    # The homelab runners take container jobs only. Harmless elsewhere.
+    container: node:24
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          TESTS_WORKFLOW: ${{ inputs.tests-workflow }}
+          DISPATCH: ${{ inputs.dispatch }}
+        with:
+          script: |
+            // ---- release-command script: test/release-command.test.js extracts from here
+            const { owner, repo } = context.repo;
+            const testsWorkflow = (process.env.TESTS_WORKFLOW ?? '').trim();
+            const dispatch = (process.env.DISPATCH ?? '').split(/\s+/).filter(Boolean);
+            const versionBranch = 'changeset-release/';
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const list = (items) => items.map((w) => `**${w}**`).join(', ');
+
+            // Merge the version PR and start the release workflows. `run` is
+            // the passing full run, or null for a repo without one.
+            // Returns quietly after saying on the PR why, when it must not merge.
+            async function ship(pr, run) {
+              const say = (body) => github.rest.issues.createComment({
+                owner, repo, issue_number: pr.number, body,
+              });
+              const unlabel = () => github.rest.issues.removeLabel({
+                owner, repo, issue_number: pr.number, name: 'release-pending',
+              }).catch(() => {});
+
+              // The PR can be behind main without having changed yet: for the
+              // 30-60s after another merge, before changesets rebuilds it. The
+              // rebuilt PR always contains main, so anything on main it lacks
+              // means a rebuild is coming, and merging now would ship a commit
+              // nobody versioned (or, with tests, a commit the run never saw).
+              const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
+                owner, repo, basehead: `${pr.head.sha}...${pr.base.ref}`,
+              });
+              if (diff.ahead_by > 0) {
+                await unlabel();
+                await say(`**Not released:** ${pr.base.ref} moved on${run ? ' while the tests ran' : ''} (${diff.ahead_by} commit${diff.ahead_by === 1 ? '' : 's'} this PR does not have yet). This PR is being rebuilt; comment \`/release\` again once it has been.`);
+                return;
+              }
+
+              try {
+                // The version PR is kept a draft (version-pr action), and
+                // GitHub will not merge a draft, even through the API.
+                if (pr.draft) {
+                  await github.graphql(
+                    'mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }',
+                    { id: pr.node_id },
+                  );
+                }
+                await github.rest.pulls.merge({
+                  owner, repo, pull_number: pr.number,
+                  merge_method: 'squash',
+                  sha: pr.head.sha,
+                  // Release guards (create-tag(s).js) read the PR number back out of this title.
+                  commit_title: `${pr.title} (#${pr.number})`,
+                });
+              } catch (e) {
+                await unlabel();
+                await say(`**Not released:** ${run ? `the full test run passed ([run](${run.html_url})), but ` : ''}merging failed: ${e.message}. Merge by hand, then run ${list(dispatch)} from the Actions page on ${pr.base.ref}.`);
+                throw e;
+              }
+              await unlabel();
+
+              const failed = [];
+              for (const workflow_id of dispatch) {
+                try {
+                  await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id, ref: pr.base.ref });
+                } catch (e) {
+                  failed.push(`${workflow_id} (${e.message})`);
+                }
+              }
+              const passed = run ? `Full test run passed ([run](${run.html_url})). ` : '';
+              if (failed.length) {
+                await say(`${passed}Merged, but starting ${failed.join(', ')} failed. Run it from the Actions page on ${pr.base.ref} to tag and publish.`);
+                throw new Error(`dispatch failed: ${failed.join(', ')}`);
+              }
+              await say(`${passed}Merged; ${list(dispatch)} ${dispatch.length === 1 ? 'is' : 'are'} running to tag and publish.`);
+            }
+
+            // A full run (workflow_dispatch) of testsWorkflow has finished:
+            // the "Full tests" status on its commit, then the merge if the
+            // branch's PR waits on /release.
+            async function finished(run) {
+              const state = run.conclusion === 'success' ? 'success'
+                : run.conclusion === 'cancelled' ? 'error' : 'failure';
+              // A run started by hand belongs to the branch, not the PR, so
+              // GitHub would not show it on the PR without this.
+              await github.rest.repos.createCommitStatus({
+                owner, repo, sha: run.head_sha, state, context: 'Full tests',
+                description: { success: 'Passed', error: 'Cancelled', failure: 'Failed' }[state],
+                target_url: run.html_url,
+              });
+
+              if (!run.head_branch.startsWith(versionBranch)) return;
+              const { data: prs } = await github.rest.pulls.list({
+                owner, repo, state: 'open', head: `${owner}:${run.head_branch}`,
+              });
+              const pr = prs.find((p) => p.labels.some((l) => l.name === 'release-pending'));
+              if (!pr) {
+                core.info('No open PR with release-pending: a test-only run, or the release was called off.');
+                return;
+              }
+              const say = (body) => github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
+              const unlabel = () => github.rest.issues.removeLabel({
+                owner, repo, issue_number: pr.number, name: 'release-pending',
+              }).catch(() => {});
+
+              if (run.conclusion === 'cancelled') {
+                // A second /release cancels the first run (the test
+                // workflow's concurrency group); the newer run has the final word.
+                const { data } = await github.rest.actions.listWorkflowRuns({
+                  owner, repo, workflow_id: testsWorkflow, branch: run.head_branch,
+                  event: 'workflow_dispatch', per_page: 5,
+                });
+                if (data.workflow_runs.some((r) => r.id !== run.id && r.created_at > run.created_at)) {
+                  core.info('Cancelled by a newer full run; leaving it to that one.');
+                  return;
+                }
+              }
+              if (run.conclusion !== 'success') {
+                await unlabel();
+                await say(`**Not released:** the full test run ${run.conclusion === 'cancelled' ? 'was cancelled' : 'failed'} ([run](${run.html_url})). Fix it and comment \`/release\` again.`);
+                return;
+              }
+              if (run.head_sha !== pr.head.sha) {
+                await unlabel();
+                await say(`**Not released:** the PR changed while its tests ran (they ran on ${run.head_sha.slice(0, 8)}; the PR is now at ${pr.head.sha.slice(0, 8)}, after another merge to ${pr.base.ref}), so the release would ship changes the full run never saw. Comment \`/release\` again.`);
+                return;
+              }
+              await ship(pr, run);
+            }
+
+            if (context.eventName === 'workflow_run') {
+              if (!testsWorkflow) return;
+              const run = context.payload.workflow_run;
+              if (run.path.replace(/@.*$/, '').split('/').pop() !== testsWorkflow) return;
+              await finished(run);
+              return;
+            }
+
+            const number = context.eventName === 'issue_comment'
+              ? context.payload.issue.number
+              : context.payload.pull_request.number;
+            // '/release' ships, '/release-tests' (and the label) only tests.
+            const command = context.eventName === 'issue_comment'
+              ? context.payload.comment.body.trim().split(/\s+/)[0]
+              : '/release-tests';
+            if (command !== '/release' && command !== '/release-tests') return;
+            const ship_ = command === '/release';
+            const react = (content) => context.eventName === 'issue_comment'
+              && github.rest.reactions.createForIssueComment({
+                owner, repo, comment_id: context.payload.comment.id, content,
+              });
+            const say = (body) => github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (pr.head.repo?.full_name !== `${owner}/${repo}`) {
+              core.setFailed('Releases and full runs start on this repo\'s branches only.');
+              return;
+            }
+            if (!ship_ && !testsWorkflow) {
+              await react('confused');
+              await say('This repo has no full test suite to run: `/release-tests` does nothing here. `/release` on the version packages PR merges and tags it.');
+              return;
+            }
+            // Shipping is the version packages PR's job only.
+            if (ship_ && !pr.head.ref.startsWith(versionBranch)) {
+              await react('confused');
+              await say('`/release` only works on the version packages PR (`chore: version packages`), which is what ships.' +
+                (testsWorkflow ? ' For a full test run on this PR, comment `/release-tests`.' : ''));
+              return;
+            }
+            if (pr.state !== 'open') {
+              await react('confused');
+              await say('This PR is not open.');
+              return;
+            }
+
+            if (context.eventName === 'issue_comment') {
+              await react('rocket');
+            } else {
+              // Off again, so adding it once more starts another run.
+              await github.rest.issues.removeLabel({
+                owner, repo, issue_number: number, name: 'release-tests',
+              }).catch(() => {});
+            }
+
+            if (!testsWorkflow) {
+              await ship(pr, null);
+              return;
+            }
+
+            if (ship_) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: ['release-pending'] });
+            }
+            const dispatchedAt = new Date(Date.now() - 10_000).toISOString();
+            await github.rest.actions.createWorkflowDispatch({
+              owner, repo, workflow_id: testsWorkflow, ref: pr.head.ref,
+            });
+            const runs = `https://github.com/${owner}/${repo}/actions/workflows/${testsWorkflow}?query=branch%3A${encodeURIComponent(pr.head.ref)}+event%3Aworkflow_dispatch`;
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: pr.head.sha, state: 'pending', context: 'Full tests',
+              description: ship_ ? 'Running; merges and ships when it passes' : 'Running',
+              target_url: runs,
+            });
+            await say(`Full test run started on \`${pr.head.ref}\` at ${pr.head.sha.slice(0, 8)}: [runs](${runs}). ` +
+              (ship_
+                ? 'When it passes this PR merges itself and the release ships. To call it off, remove the release-pending label.'
+                : 'A release is tagged only once a run like this has passed on the final commit.'));
+
+            // Find the run just started, then wait for it to finish.
+            let run;
+            for (let i = 0; i < 24 && !run; i++) {
+              await sleep(5_000);
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                owner, repo, workflow_id: testsWorkflow, branch: pr.head.ref,
+                event: 'workflow_dispatch', per_page: 5,
+              });
+              run = data.workflow_runs.find((r) => r.created_at >= dispatchedAt);
+            }
+            if (!run) {
+              core.setFailed('The full test run did not appear within two minutes.');
+              return;
+            }
+            core.info(`Waiting for ${run.html_url}`);
+            while (run.status !== 'completed') {
+              await sleep(30_000);
+              run = (await github.rest.actions.getWorkflowRun({ owner, repo, run_id: run.id })).data;
+            }
+            await finished(run);

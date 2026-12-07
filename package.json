@@ -1,0 +1,11 @@
+{
+  "name": "sm-merlot-github",
+  "private": true,
+  "description": "Shared GitHub Actions workflows and actions for sm-merlot projects.",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "yaml": "^2.9.1"
+  }
+}

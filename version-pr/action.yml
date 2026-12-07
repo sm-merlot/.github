@@ -1,0 +1,81 @@
+name: Version PR
+description: >-
+  Run after changesets/action opens or updates the "chore: version packages"
+  PR: keep it a draft, say on it how to ship it (/release), and assign it to
+  Scott with a review request so it shows in his PR list.
+
+# Every step here is best-effort: a failure warns and never holds up a release.
+# changesets rewrites the PR body on every push to main, so this runs every time.
+
+inputs:
+  pr-number:
+    description: The version PR's number (changesets/action's pr-number output).
+    required: true
+  full-tests:
+    description: >-
+      'true' when /release runs a full test suite first (release-command's
+      tests-workflow is set). Only changes the note on the PR.
+    default: 'false'
+  note:
+    description: Markdown added after the note, e.g. a link to a release checklist.
+    default: ''
+  assignee:
+    description: Assigned the PR and asked to review it.
+    default: scme0
+  github-token:
+    description: Token for the GitHub API.
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/github-script@v9
+      env:
+        PR_NUMBER: ${{ inputs.pr-number }}
+        FULL_TESTS: ${{ inputs.full-tests }}
+        NOTE: ${{ inputs.note }}
+        ASSIGNEE: ${{ inputs.assignee }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          // ---- version-pr script: test/version-pr.test.js extracts from here
+          const { owner, repo } = context.repo;
+          const pull_number = Number(process.env.PR_NUMBER);
+          const assignee = process.env.ASSIGNEE;
+          const marker = '<!-- sm-merlot/.github version-pr -->';
+          const attempt = async (what, fn) => {
+            try { await fn(); } catch (e) { core.warning(`${what} failed: ${e.message}`); }
+          };
+
+          const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+
+          await attempt('Adding the note', async () => {
+            if ((pr.body ?? '').includes(marker)) return;
+            const how = process.env.FULL_TESTS === 'true'
+              ? 'Comment `/release`: the full test suite runs, and when it passes this PR merges itself and the release is tagged and published. `/release-tests` runs the suite without merging.'
+              : 'Comment `/release`: this PR merges itself and the release is tagged and published.';
+            const extra = (process.env.NOTE ?? '').trim();
+            const note = `${marker}\n## To ship\n\n${how} It is a draft so it is only merged that way.${extra ? `\n\n${extra}` : ''}`;
+            await github.rest.pulls.update({ owner, repo, pull_number, body: `${pr.body ?? ''}\n\n---\n\n${note}\n` });
+          });
+
+          // A draft, so the merge button is not one click away. Re-applied
+          // every run, since changesets may recreate the PR.
+          await attempt('Making it a draft', async () => {
+            if (pr.draft) return;
+            await github.graphql(
+              'mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }',
+              { id: pr.node_id },
+            );
+          });
+
+          // github-actions[bot] authors the PR, so it shows in no one's lists.
+          // An assignee alone keeps it out of GitHub's default PR list; the
+          // review request puts it there. Each may fail on its own (a PR
+          // authored by the assignee cannot request their own review).
+          await attempt('Assigning', () => github.rest.issues.addAssignees({
+            owner, repo, issue_number: pull_number, assignees: [assignee],
+          }));
+          await attempt('Requesting review', () => github.rest.pulls.requestReviewers({
+            owner, repo, pull_number, reviewers: [assignee],
+          }));

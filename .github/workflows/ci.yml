@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: homelab-1gb
+    container: node:24
+    steps:
+      - uses: actions/checkout@v7
+      - run: npm ci
+      # Runs the inline scripts of release-command.yml and version-pr/action.yml.
+      - run: npm test
+
+  actionlint:
+    runs-on: homelab-1gb
+    container: rhysd/actionlint:1.7.12
+    steps:
+      - uses: actions/checkout@v7
+      - run: actionlint -color
