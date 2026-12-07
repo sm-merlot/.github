@@ -42,6 +42,7 @@ After `changesets/action`:
 ```yaml
       - name: Version PR
         if: steps.changesets.outputs.pr-number != ''
+        continue-on-error: true # never hold up a release
         uses: sm-merlot/.github/version-pr@<sha> # v1.0.0
         with:
           pr-number: ${{ steps.changesets.outputs.pr-number }}
