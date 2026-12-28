@@ -55,7 +55,9 @@ on:
 
 jobs:
   release:
-    # issue_comment: /release or /release-tests, from someone with write access.
+    # issue_comment: /release or /release-tests, from someone with write access
+    # or from our own GitHub App merlot-dispatch (a button in the Dispatch app).
+    # Only GitHub gives out logins that end in [bot], so nobody can pose as it.
     # pull_request: the release-tests label, on a branch of this repo.
     # workflow_run: a full test run a person started from the Actions page.
     # (/release's own runs never arrive here: GITHUB_TOKEN starts them.)
@@ -65,7 +67,8 @@ jobs:
        startsWith(github.event.comment.body, '/release') &&
        (github.event.comment.author_association == 'OWNER' ||
         github.event.comment.author_association == 'MEMBER' ||
-        github.event.comment.author_association == 'COLLABORATOR')) ||
+        github.event.comment.author_association == 'COLLABORATOR' ||
+        github.event.comment.user.login == 'merlot-dispatch[bot]')) ||
       (github.event_name == 'pull_request' &&
        github.event.label.name == 'release-tests' &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
