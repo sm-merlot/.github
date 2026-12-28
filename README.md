@@ -21,7 +21,8 @@ To ship, comment **`/release`** on it.
 - **Everything else**: the PR merges straight away and the release workflow
   tags and publishes the new version.
 
-Only people with write access can use the commands.
+Only people with write access can use the commands, and the GitHub App
+`merlot-dispatch`, which comments `/release` for the button in the Dispatch app.
 
 ## What is here
 
