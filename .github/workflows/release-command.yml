@@ -76,7 +76,7 @@ jobs:
     # take no CI slot, so nothing heavier queues behind it.
     runs-on: ${{ inputs.runs-on }}
     # The homelab runners take container jobs only. Harmless elsewhere.
-    container: node:24
+    container: node:26
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/github-script@v9
